@@ -1,0 +1,36 @@
+version: 1
+hook_mode: enforce
+
+blocked_paths:
+  - ".env"
+  - ".env.*"
+  - "*.pem"
+  - "*.key"
+  - "id_rsa"
+  - "id_ed25519"
+  - "credentials"
+  - ".netrc"
+  - ".npmrc"
+  - "auth.json"
+
+allowed_paths:
+  - ".env.example"
+  - ".env.sample"
+  - ".env.template"
+
+blocked_commands:
+  - "doppler\\s+secrets\\s+.*--plain"
+  - "kubectl\\s+get\\s+secrets?\\s+.*-o\\s*(?:yaml|json)"
+  - "(?i)\\bprintenv\\b"
+
+custom_detectors:
+  - id: "internal-api-token"
+    name: "Internal Service Token"
+    severity: CRITICAL
+    pattern: "acme_live_[A-Za-z0-9]{24,64}"
+
+mcp:
+  require_pinned_packages: true
+  block_toxic_combos: false
+  blocked_servers:
+    - "unapproved-shell-mcp"
