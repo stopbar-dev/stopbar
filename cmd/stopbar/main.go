@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stopbar-dev/stopbar/internal/cache"
+	"github.com/stopbar-dev/stopbar/internal/cloudclient"
 	"github.com/stopbar-dev/stopbar/internal/discovery"
 	"github.com/stopbar-dev/stopbar/internal/mcp"
 	"github.com/stopbar-dev/stopbar/internal/policy"
@@ -27,12 +28,16 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		usage(stderr)
+		usage(stderr, false)
 		return 2
 	}
 	switch args[0] {
 	case "scan":
 		return runScan(args[1:], stdout, stderr)
+	case "protect":
+		return runProtect(args[1:], stdout, stderr)
+	case "status":
+		return runStatus(args[1:], stdout, stderr)
 	case "scrub":
 		return runScrub(args[1:], stdout, stderr)
 	case "mcp":
@@ -61,11 +66,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "stopbar %s\n", version)
 		return 0
 	case "-h", "--help", "help":
-		usage(stdout)
+		showAll := len(args) > 1 && (args[1] == "--all" || args[1] == "-all" || args[1] == "all")
+		usage(stdout, showAll)
 		return 0
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
-		usage(stderr)
+		usage(stderr, false)
 		return 2
 	}
 }
@@ -205,19 +211,15 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(report.SecretFindings) == 0 && len(report.MCPRisks) == 0 {
-		_, _ = fmt.Fprintf(stdout, "  Clean — zero leaked secrets or MCP risks detected.\n\n")
+		_, _ = fmt.Fprintf(stdout, "  Clean — zero leaked secrets or MCP risks detected.\n")
+		_, _ = fmt.Fprintf(stdout, "  Next step: stopbar status\n\n")
 	} else {
 		_, _ = fmt.Fprintf(stdout, "Next steps:\n")
 		if len(report.SecretFindings) > 0 {
-			if !*doVerify {
-				_, _ = fmt.Fprintf(stdout, "  • Check which keys are live  : stopbar scan --verify\n")
-			}
-			_, _ = fmt.Fprintf(stdout, "  • Preview in-place redaction : stopbar scrub --all\n")
-			_, _ = fmt.Fprintf(stdout, "  • Redact transcripts safely  : stopbar scrub --all --apply\n")
-			_, _ = fmt.Fprintf(stdout, "  • Block future leaks live    : stopbar hook install\n")
-		}
-		if len(report.MCPRisks) > 0 {
-			_, _ = fmt.Fprintf(stdout, "  • Lock MCP tool schemas      : stopbar mcp lock --lock mcp.lock.json\n")
+			_, _ = fmt.Fprintf(stdout, "  • Scrub leaks & protect agents : stopbar protect --scrub\n")
+			_, _ = fmt.Fprintf(stdout, "  • Add hooks without scrubbing  : stopbar protect\n")
+		} else if len(report.MCPRisks) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  • Protect agents & verify      : stopbar protect\n")
 		}
 		_, _ = fmt.Fprintln(stdout)
 	}
@@ -231,6 +233,7 @@ func runScrub(args []string, stdout, stderr io.Writer) int {
 	all := fs.Bool("all", false, "Scrub all discovered local agent transcripts")
 	apply := fs.Bool("apply", false, "Write redacted files atomically (default is dry-run)")
 	includeLow := fs.Bool("include-low", false, "Also redact LOW severity local/Docker DB URLs")
+	noSync := fs.Bool("no-sync", false, "Skip automatic Stopbar Cloud sync after scrubbing")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -279,6 +282,13 @@ func runScrub(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "\nSummary (%s): %d secret occurrences across %d file(s).\n", mode, totalSecrets, totalFiles)
 	if !*apply && totalSecrets > 0 {
 		_, _ = fmt.Fprintf(stdout, "Re-run with --apply to redact in place.\n")
+	}
+	if *apply && errCount == 0 && !*noSync {
+		if _, credErr := cloudclient.LoadCredentials(cloudclient.DefaultCredentialsPath()); credErr == nil {
+			if syncCode := runSync([]string{"-quiet"}, stdout, stderr); syncCode == 0 {
+				_, _ = fmt.Fprintln(stdout, "Synced clean status to Stopbar Cloud.")
+			}
+		}
 	}
 	if errCount > 0 {
 		return 1

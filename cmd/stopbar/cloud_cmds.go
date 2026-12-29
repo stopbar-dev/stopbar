@@ -69,6 +69,164 @@ func groupFindings(findings []scanner.SecretFinding) []*findingGroup {
 	return out
 }
 
+// runProtect is the single front-door command to protect a developer laptop:
+// optional transcript scrub, optional Cloud enrollment, hook installation,
+// live verification, and automatic background sync when enrolled.
+func runProtect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("protect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	doScrub := fs.Bool("scrub", false, "Redact leaked secrets in local transcripts before installing hooks")
+	apiURL := fs.String("url", envOr("STOPBAR_API_URL", "https://app.stopbar.dev"), "Stopbar Control Plane URL")
+	token := fs.String("token", os.Getenv("STOPBAR_ENROLL_TOKEN"), "Organization enrollment token (optional)")
+	allHarnesses := fs.Bool("all", false, "Configure Claude Code, Cursor, and Codex even if not yet installed")
+	skipDaemon := fs.Bool("no-daemon", false, "Skip installing the 15-minute background sync agent")
+	noApplyKit := fs.Bool("no-apply-kit", false, "Do not merge org Managed MCPs or Team Rules into local harness configs")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: cannot resolve home dir: %v\n", err)
+		return 1
+	}
+	cwd, _ := os.Getwd()
+	pol := policy.LoadEffective(cwd)
+
+	// 1. Optional in-place redaction (defer sync until step 5).
+	if *doScrub {
+		if code := runScrub([]string{"--all", "--apply", "--no-sync"}, stdout, stderr); code != 0 {
+			return code
+		}
+	}
+
+	// 2. Optional Cloud enrollment.
+	if strings.TrimSpace(*token) != "" {
+		if code := runEnroll([]string{"-url", *apiURL, "-token", *token}, stdout, stderr); code != 0 {
+			return code
+		}
+	}
+
+	// 3. Install native hooks & deny rules across detected agents.
+	applyArgs := []string{}
+	if *allHarnesses {
+		applyArgs = append(applyArgs, "-all")
+	}
+	if code := runApply(applyArgs, stdout, stderr); code != 0 {
+		if hCode := runHook([]string{"install"}, nil, stdout, stderr); hCode != 0 {
+			return hCode
+		}
+	}
+
+	// 4. Compact live verification summary.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	rep := doctor.Run(ctx, home, pol, "")
+	cancel()
+
+	_, _ = fmt.Fprintln(stdout, "\nHook verification:")
+	installedCount := 0
+	for _, hr := range rep.Harnesses {
+		if !hr.Installed {
+			continue
+		}
+		installedCount++
+		verdict := string(hr.Status)
+		if hr.TotalProbes > 0 {
+			verdict = fmt.Sprintf("%s (%d/%d probes passed)", hr.Status, hr.PassedProbes, hr.TotalProbes)
+		}
+		_, _ = fmt.Fprintf(stdout, "  • %-14s %s\n", hr.DisplayName, verdict)
+	}
+	if installedCount == 0 {
+		_, _ = fmt.Fprintln(stdout, "  • No supported coding agents detected yet (pass --all to pre-configure).")
+	}
+
+	// 5. If enrolled in Stopbar Cloud, enable 15m background sync and push fresh posture.
+	if _, credErr := cloudclient.LoadCredentials(cloudclient.DefaultCredentialsPath()); credErr == nil {
+		if !*skipDaemon {
+			if code := runDaemon([]string{"install"}, stdout, stderr); code != 0 {
+				_, _ = fmt.Fprintln(stderr, "warning: background daemon setup skipped; hook auto-sync remains active")
+			}
+		}
+		syncArgs := []string{}
+		if *noApplyKit {
+			syncArgs = append(syncArgs, "-no-apply-kit")
+		}
+		return runSync(syncArgs, stdout, stderr)
+	}
+	return 0
+}
+
+// runStatus prints a compact protection card: hook status, leak count, and Cloud sync state.
+func runStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: cannot resolve home dir: %v\n", err)
+		return 1
+	}
+	cwd, _ := os.Getwd()
+	pol := policy.LoadEffective(cwd)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	rep := doctor.Run(ctx, home, pol, "")
+	cancel()
+
+	cachePath := cache.DefaultPath()
+	prevCache := cache.Load(cachePath)
+	targets := discovery.DiscoverTranscripts(home)
+	allFindings, stats, nextCache := scanner.ScanFiles(targets, prevCache)
+	_ = cache.Save(cachePath, nextCache)
+	findings := scanner.FilterByMinSeverity(allFindings, secrets.SeverityMedium)
+	groups := groupFindings(findings)
+
+	_, _ = fmt.Fprintf(stdout, "\nStopbar Status (v%s)\n", version)
+	_, _ = fmt.Fprintln(stdout, "──────────────────────────────────────────")
+	_, _ = fmt.Fprintln(stdout, "Agents:")
+	installedCount := 0
+	for _, hr := range rep.Harnesses {
+		if !hr.Installed {
+			continue
+		}
+		installedCount++
+		verdict := string(hr.Status)
+		if hr.TotalProbes > 0 {
+			verdict = fmt.Sprintf("%s (%d/%d)", hr.Status, hr.PassedProbes, hr.TotalProbes)
+		}
+		_, _ = fmt.Fprintf(stdout, "  %-14s %s\n", hr.DisplayName, verdict)
+	}
+	if installedCount == 0 {
+		_, _ = fmt.Fprintln(stdout, "  None detected (run `stopbar protect --all` to pre-configure)")
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Transcripts:   %d scanned, %d unique leak(s) (>= MEDIUM)\n", stats.FilesScanned, len(groups))
+
+	creds, credErr := cloudclient.LoadCredentials(cloudclient.DefaultCredentialsPath())
+	if credErr != nil {
+		_, _ = fmt.Fprintln(stdout, "Cloud sync:    Not connected (run `stopbar protect -token <org_token>`)")
+	} else {
+		dSt := daemon.Status(home)
+		lastSync := "never"
+		if info, statErr := os.Stat(filepath.Join(home, ".cache", "stopbar", "last_sync")); statErr == nil {
+			lastSync = info.ModTime().UTC().Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(stdout, "Cloud sync:    Connected to %s (%s)\n", nonEmpty(creds.OrgName, creds.APIURL), creds.APIURL)
+		_, _ = fmt.Fprintf(stdout, "  Background:  %s (%s) · last sync %s\n", boolBadge(dSt.Installed), dSt.Platform, lastSync)
+	}
+	_, _ = fmt.Fprintln(stdout)
+	return 0
+}
+
 // runSetup performs 1-command Day-1 laptop onboarding: enroll + hooks + 15m background sync + initial sync.
 func runSetup(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
@@ -677,17 +835,29 @@ func envOr(k, fallback string) string {
 	return fallback
 }
 
-func usage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, `stopbar — Local Secret-Leak Shield & Cross-Harness Config Sync for AI Coding Agents
+func usage(w io.Writer, showAll bool) {
+	_, _ = fmt.Fprintln(w, `stopbar — Local Secret-Leak Shield for AI Coding Agents
 
 Commands:
+  stopbar scan [--verify] [--json]
+      Scan Claude Code, Codex, Antigravity & Cursor transcripts + MCP configs for leaks.
+
+  stopbar protect [--scrub] [-token <org_token>] [-url <api_url>] [--all]
+      Install secret-blocking hooks, verify they work, optionally scrub leaks, and connect Cloud.
+
+  stopbar status
+      Show agent hook protection, leaked secret count, and Stopbar Cloud sync status.`)
+	if !showAll {
+		_, _ = fmt.Fprintln(w, `
+Run "stopbar help --all" to see advanced and plumbing commands.`)
+		return
+	}
+	_, _ = fmt.Fprintln(w, `
+Advanced commands:
   stopbar setup -url <api_url> -token <org_token>
       1-command onboarding: enroll laptop, install hooks, enable 15m auto-sync, and sync org kit.
 
-  stopbar scan [--verify] [--min-severity MEDIUM] [--no-cache] [--project <dir>] [--all] [--json]
-      Scan Claude Code, Codex, Antigravity & Cursor transcripts + MCP configs (>1 GB/s).
-
-  stopbar scrub [--file <path> | --all] [--apply]
+  stopbar scrub [--file <path> | --all] [--apply] [--no-sync]
       Safely redact leaked secrets in local agent transcripts (dry-run by default).
 
   stopbar mcp <lock|verify> [--project <dir>] [--lock mcp.lock.json]
